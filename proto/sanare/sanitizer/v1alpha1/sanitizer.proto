@@ -1,0 +1,208 @@
+syntax = "proto3";
+
+package sanare.sanitizer.v1alpha1;
+
+import "google/protobuf/duration.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/k8s-sanare/sanare-api/gen/go/sanare/sanitizer/v1alpha1;sanitizerv1alpha1";
+
+// SanitizerService заменяет чувствительные значения в диагностических данных
+// типизированными токенами и хранит таблицу обратной замены у себя, в сессии
+// с ограниченным временем жизни.
+//
+// Исходные значения покидают санитайзер только в ответе Restore и только для
+// токенов, переданных в Restore.
+//
+// В v1alpha1 сервис доступен только локально через Unix-сокет: аутентификации
+// клиентов и привязки сессии к клиенту нет (см. README.md, раздел «Доступ»).
+//
+// Транспорт, лимиты, коды ошибок и правила проверки ответов описаны в README.md.
+service SanitizerService {
+  // Sanitize очищает фрагменты и запоминает соответствия в сессии session_id.
+  //
+  // create_session = true: создаёт сессию; если она уже есть, вызов
+  // продолжает её (так повтор после потерянного ответа безопасен).
+  // create_session = false: сессия должна существовать, иначе NOT_FOUND.
+  //
+  // В пределах сессии одно значение всегда получает один токен, в том числе
+  // в разных вызовах. Вызов атомарен: либо все новые соответствия добавлены
+  // в сессию и возвращён полный ответ, либо сессия не изменилась и
+  // возвращена ошибка.
+  rpc Sanitize(SanitizeRequest) returns (SanitizeResponse);
+
+  // Restore подставляет исходные значения вместо токенов в переданные
+  // значения. Не меняет сессию и не продлевает её; повтор безопасен.
+  //
+  // Если хотя бы одно совпадение с шаблоном токена не найдено в сессии,
+  // не восстанавливается ничего: ответ содержит только unknown_tokens.
+  rpc Restore(RestoreRequest) returns (RestoreResponse);
+
+  // EndSession удаляет сессию и затирает исходные значения.
+  // Идемпотентен: отсутствие сессии не ошибка.
+  // Вызывающая сторона закрывает сессию при любом исходе работы с ней,
+  // в том числе когда Restore не понадобился.
+  rpc EndSession(EndSessionRequest) returns (EndSessionResponse);
+}
+
+message SanitizeRequest {
+  // UUID версии 4 в каноническом виде (36 символов). Генерирует вызывающая
+  // сторона; не секретен.
+  string session_id = 1;
+
+  // Создать сессию, если её нет.
+  bool create_session = 2;
+
+  // Время жизни сессии от момента создания: от 1 с до 1 ч.
+  // Обязателен при create_session = true, иначе игнорируется.
+  // Срок жизни не продлевается.
+  google.protobuf.Duration ttl = 3;
+
+  // Идентификатор для корреляции логов, например "default/web-7k2xq".
+  // Не секретен. На результат не влияет.
+  string incident_id = 4;
+
+  // От 1 до 64 фрагментов с уникальными в пределах запроса id.
+  repeated Fragment fragments = 5;
+}
+
+message SanitizeResponse {
+  // Те же фрагменты в том же порядке, с теми же id и kind; content очищен.
+  repeated Fragment fragments = 1;
+
+  // Токены, встречающиеся в fragments этого ответа, без исходных значений.
+  // Порядок: по типу, затем по номеру.
+  repeated TokenInfo tokens = 2;
+
+  // Момент, после которого сессия удаляется.
+  google.protobuf.Timestamp expire_time = 3;
+
+  // Версия санитайзера и его правил или модели, например "0.1.0+rules.3".
+  string sanitizer_version = 4;
+}
+
+message Fragment {
+  // Непрозрачный идентификатор, уникальный в пределах запроса:
+  // 1–128 байт из [a-z0-9._/-], например "log/0/previous" или "manifest".
+  // Санитайзер его не обрабатывает, поэтому вызывающая сторона не помещает
+  // в id данные из содержимого фрагментов.
+  string id = 1;
+
+  FragmentKind kind = 2;
+
+  // Содержимое в формате, который задаёт kind. Тип bytes, потому что логи
+  // контейнеров могут содержать последовательности, не являющиеся
+  // корректным UTF-8.
+  bytes content = 3;
+}
+
+// Вид фрагмента задаёт формат content и правила замены.
+enum FragmentKind {
+  FRAGMENT_KIND_UNSPECIFIED = 0;
+
+  // Вывод одного контейнера (pods/log), сырые байты в произвольной кодировке.
+  FRAGMENT_KIND_LOG = 1;
+
+  // JSON-массив объектов core/v1 Event.
+  FRAGMENT_KIND_EVENT = 2;
+
+  // JSON-объект apps/v1 Deployment без metadata.managedFields и без status.
+  FRAGMENT_KIND_MANIFEST = 3;
+
+  // JSON-объект core/v1 PodStatus.
+  FRAGMENT_KIND_STATUS = 4;
+
+  // Произвольный текст без известной структуры; обрабатывается как
+  // FRAGMENT_KIND_LOG, но без правил, специфичных для Kubernetes.
+  FRAGMENT_KIND_TEXT = 5;
+
+  // Произвольный JSON-документ без известной схемы.
+  FRAGMENT_KIND_JSON = 6;
+}
+
+// Для FRAGMENT_KIND_EVENT, FRAGMENT_KIND_MANIFEST, FRAGMENT_KIND_STATUS и
+// FRAGMENT_KIND_JSON заменяются только строковые значения JSON (целиком или частично); ключи,
+// числа, булевы значения и структура не меняются, результат остаётся
+// корректным JSON.
+
+message TokenInfo {
+  // Токен в том виде, в каком он стоит в тексте, например "<HOST_1>".
+  // Формат: "<" + имя типа + "_" + номер + ">", где имя типа — значение
+  // TokenType без префикса "TOKEN_TYPE_", номер — от 1, отдельно для каждого
+  // типа в пределах сессии. Общий шаблон: <[A-Z]+_[1-9][0-9]*>.
+  string token = 1;
+
+  // Никогда не TOKEN_TYPE_UNSPECIFIED.
+  TokenType type = 2;
+}
+
+message RestoreRequest {
+  string session_id = 1;
+
+  // От 1 до 256 значений. Вызывающая сторона передаёт отдельные строковые
+  // значения (например, поля value из JSON Patch), а не документ целиком:
+  // кодирование результата обратно в документ выполняет она сама.
+  repeated RestoreItem items = 2;
+}
+
+message RestoreItem {
+  // Уникален в пределах запроса, 1–128 байт из [a-z0-9._/-], например "op/0/value".
+  string id = 1;
+
+  // Значение с токенами.
+  bytes text = 2;
+}
+
+message RestoreResponse {
+  // Пусто, если unknown_tokens не пусто. Иначе — те же элементы в том же
+  // порядке с подставленными исходными значениями.
+  repeated RestoredItem items = 1;
+
+  // Совпадения с шаблоном токена, которых нет в сессии, без повторов,
+  // в порядке первого появления.
+  repeated string unknown_tokens = 2;
+}
+
+message RestoredItem {
+  string id = 1;
+
+  // Значение с подставленными исходными значениями.
+  bytes text = 2;
+
+  // Сколько замен выполнено в этом элементе.
+  uint32 replacements = 3;
+}
+
+message EndSessionRequest {
+  string session_id = 1;
+}
+
+message EndSessionResponse {
+  // Была ли сессия на момент вызова (для метрик; на поведение не влияет).
+  bool found = 1;
+}
+
+// Тип скрытого значения. Список уточняется автором санитайзера; новые типы
+// добавляются в конец перечисления.
+enum TokenType {
+  TOKEN_TYPE_UNSPECIFIED = 0;
+
+  // Пароли, ключи, токены доступа, строки подключения целиком.
+  TOKEN_TYPE_SECRET = 1;
+
+  // Доменные имена.
+  TOKEN_TYPE_HOST = 2;
+
+  // Адреса IPv4 и IPv6.
+  TOKEN_TYPE_IP = 3;
+
+  TOKEN_TYPE_EMAIL = 4;
+
+  TOKEN_TYPE_URL = 5;
+
+  TOKEN_TYPE_USERNAME = 6;
+
+  // Чувствительное значение без более точного типа, а также подстроки
+  // входных данных, совпадающие с шаблоном токена (см. README.md, инвариант 4).
+  TOKEN_TYPE_OTHER = 7;
+}
