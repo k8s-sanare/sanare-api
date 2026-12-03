@@ -1,0 +1,92 @@
+# Размещение санитайзера в поде оператора.
+# Патч для config/manager/manager.yaml проекта Kubebuilder
+# (Deployment controller-manager, контейнер manager).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: controller-manager
+  namespace: system
+spec:
+  template:
+    spec:
+      # Токен ServiceAccount не монтируется во все контейнеры автоматически:
+      # санитайзеру он не нужен. Оператору он монтируется явно (том kube-api-access).
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+
+      initContainers:
+        # Native sidecar: стартует до manager и живёт, пока живёт под.
+        - name: sanitizer
+          image: ghcr.io/k8s-sanare/sanare-sanitizer:v0.1.0
+          restartPolicy: Always
+          args:
+            - --socket=/run/sanare/sanitizer.sock
+          startupProbe:
+            exec:
+              command:
+                - /bin/grpc_health_probe
+                - -addr=unix:///run/sanare/sanitizer.sock
+                - -service=sanare.sanitizer.v1alpha1.SanitizerService
+            periodSeconds: 1
+            failureThreshold: 30
+          livenessProbe:
+            exec:
+              command:
+                - /bin/grpc_health_probe
+                - -addr=unix:///run/sanare/sanitizer.sock
+                - -service=sanare.sanitizer.v1alpha1.SanitizerService
+            periodSeconds: 10
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources: {}  # указывает автор санитайзера по замерам
+          volumeMounts:
+            - name: sanitizer-socket
+              mountPath: /run/sanare
+
+      containers:
+        - name: manager
+          env:
+            - name: SANITIZER_ADDR
+              value: unix:///run/sanare/sanitizer.sock
+          volumeMounts:
+            - name: sanitizer-socket
+              mountPath: /run/sanare
+            - name: kube-api-access
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+
+      volumes:
+        # Общая директория для сокета: tmpfs, на диск ничего не пишется.
+        - name: sanitizer-socket
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        # То же, что Kubernetes монтирует при automountServiceAccountToken: true,
+        # но только в контейнер manager.
+        - name: kube-api-access
+          projected:
+            defaultMode: 0444
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3607
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace
